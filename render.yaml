@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: threads-video-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: VIDEO_SIZE
+        value: 540x960
+      - key: MAX_SEC
+        value: "60"
+      - key: CONTENT_LANG
+        value: vi
