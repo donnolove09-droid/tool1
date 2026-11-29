@@ -11,5 +11,3 @@ services:
         value: 540x960
       - key: MAX_SEC
         value: "60"
-      - key: CONTENT_LANG
-        value: vi
