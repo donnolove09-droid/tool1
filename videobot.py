@@ -1,4 +1,4 @@
-"""Threads Video Bot: tạo video kiểu Threads (giọng đọc nam/nữ, nhạc YouTube, video nền) qua bot Telegram."""
+"""Threads Video Bot: tạo video kiểu Threads (giọng đọc nam/nữ, nhạc, video nền) từ nội dung tiếng Việt qua bot Telegram."""
 import asyncio, hashlib, hmac, html, ipaddress, os, random, re, shutil, socket, tempfile, time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,7 +10,30 @@ import yt_dlp
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from PIL import Image, ImageDraw, ImageFont
 
-E = os.getenv
+def load_env(path=".env"):
+    """Chạy local: đọc file .env cùng thư mục (không ghi đè biến đã có, bỏ qua giá trị trống)."""
+    p = Path(path)
+    if not p.is_file():
+        return
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            if v:
+                os.environ.setdefault(k.strip(), v)
+
+
+load_env()
+
+
+def E(key, default=""):
+    """Đọc biến môi trường; giá trị trống được coi như chưa đặt."""
+    return os.getenv(key) or default
+
+
 BOT = E("BOT_TOKEN", "").strip()
 API = f"https://api.telegram.org/bot{BOT}"
 TG_SECRET = hashlib.sha256(BOT.encode()).hexdigest()
@@ -19,6 +42,7 @@ MAX_SEC = int(E("MAX_SEC", "60"))  # độ dài tối đa của video (giây)
 MAX_QUEUE = int(E("MAX_QUEUE", "3"))  # số video xử lý/chờ cùng lúc
 COOLDOWN = int(E("COOLDOWN", "60"))  # giãn cách giữa 2 video của cùng một người (giây)
 RATE = E("TTS_RATE", "+8%")
+UA = "threads-video-bot/1.0"
 ROOT = Path(E("WORK_DIR", "/tmp/vd"))
 ROOT.mkdir(parents=True, exist_ok=True)
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans{}.ttf"
@@ -30,12 +54,18 @@ VI = re.compile("[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽê�
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE00-\uFE0F\u200D\u20E3]+")
 KEYS = ("video", "animation", "audio", "voice", "document", "video_note")
 SAFE_FMT = {"mov", "mp4", "matroska", "webm", "mp3", "ogg", "wav", "flac", "aac", "avi", "mpegts", "asf"}
+# Nguồn nội dung và kho từ khoá tự chọn (đổi bằng biến môi trường)
+VN_QUERIES = E("VN_QUERIES", "tâm sự|chuyện thật|Việt Nam|cuộc sống|hài hước").split("|")
+VN_TAGS = E("VN_TAGS", "vietnam,tiếngviệt,việtnam,hànội,sàigòn").split(",")
+MUSIC_Q = E("MUSIC_QUERIES", "nhạc việt lofi chill|nhạc việt buồn lofi|nhạc trẻ việt nam hay nhất|vpop lofi").split("|")
+BG_Q = E("BG_QUERIES", "minecraft parkour gameplay no copyright|subway surfers gameplay no copyright").split("|")
+PEXELS_Q = E("PEXELS_QUERIES", "vietnam|saigon|ha noi|rain city|nature").split("|")
 COMMANDS = [
     ("giongnam", "Giọng đọc nam"),
     ("giongnu", "Giọng đọc nữ"),
-    ("nhacvd", "Nhạc nền: /nhacvd tên bài hát YTB"),
-    ("videonguon", "Video nền: gửi video hoặc link"),
-    ("laycm", "Tự lấy bài, bình luận hay và tạo video"),
+    ("nhacvd", "Nhạc nền: tên bài hát, link YouTube hoặc bỏ trống để tự chọn"),
+    ("videonguon", "Video nền: link, từ khoá hoặc bỏ trống để tự chọn"),
+    ("laycm", "Tự lấy bài, bình luận tiếng Việt hay và tạo video"),
     ("taovd", "Tạo video"),
     ("reset", "Xoá cài đặt"),
     ("help", "Hướng dẫn"),
@@ -43,22 +73,25 @@ COMMANDS = [
 HELP = """Lệnh:
 /giongnam - giọng nam
 /giongnu - giọng nữ
-/nhacvd tên bài hát YTB - nhạc nền
-/videonguon link - video nền (hoặc gửi video kèm lệnh)
-/laycm - tự lấy bài, bình luận hay và tạo video
+/nhacvd [tên bài hát hoặc link YouTube] - nhạc nền, bỏ trống để tự chọn nhạc Việt
+/videonguon [link hoặc từ khoá] - video nền, bỏ trống để tự chọn
+/laycm [từ khoá] - tự lấy bài và bình luận tiếng Việt hay, tạo video
 /taovd [nội dung] - tạo video
-/reset - xoá cài đặt"""
+/nhacvd tắt, /videonguon tắt - không dùng nhạc, nền trơn
+/reset - xoá cài đặt
+Chưa đặt nhạc hoặc video nền thì bot tự chọn."""
 
 SEM, DL = asyncio.Semaphore(1), asyncio.Semaphore(2)  # render 1 video/lần, tải tối đa 2 file/lần
 S, BUSY, LAST, INFO = {}, set(), {}, {}  # trạng thái theo chat, chat đang xử lý, lần cuối, thông tin bot
 
 
 def st(chat):
+    # music/bg: None = tự chọn, "off" = không dùng, chuỗi = đường dẫn file
     return S.setdefault(chat, {"voice": "nu", "music": None, "bg": None, "items": [], "used": set()})
 
 
 def drop(p):
-    if p:
+    if p and p != "off":
         Path(p).unlink(missing_ok=True)
 
 
@@ -122,21 +155,22 @@ async def tg_file(m, dest):
     return str(dest)
 
 
-def ytdl(target, out, audio=True):
-    opts = {
-        "outtmpl": str(out) + ".%(ext)s",
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "socket_timeout": 30,
-        "max_filesize": 100_000_000,
-        "format": "bestaudio/best" if audio else "best[height<=720][ext=mp4]/best[height<=720]/best",
-        "match_filter": yt_dlp.utils.match_filter_func("duration <= 600"),
-    }
+# ---------- Nhạc và video nền ----------
+def yt_opts(**kw):
+    o = {"quiet": True, "no_warnings": True, "socket_timeout": 30, **kw}
     if E("YT_COOKIES"):  # nội dung file cookies.txt, giúp vượt chặn bot của YouTube
         ck = ROOT / "cookies.txt"
         ck.write_text(E("YT_COOKIES"))
-        opts["cookiefile"] = str(ck)
+        o["cookiefile"] = str(ck)
+    return o
+
+
+def ytdl(target, out, audio=True):
+    fmt = "bestaudio/best" if audio else "bestvideo[height<=720][ext=mp4]/bestvideo[height<=720]/best[height<=720]/best"
+    opts = yt_opts(
+        outtmpl=str(out) + ".%(ext)s", noplaylist=True, max_filesize=100_000_000, format=fmt,
+        match_filter=yt_dlp.utils.match_filter_func("duration <= 600"),
+    )
     with yt_dlp.YoutubeDL(opts) as y:
         info = y.extract_info(target, download=True)
         if info and info.get("entries") is not None:
@@ -149,20 +183,78 @@ def ytdl(target, out, audio=True):
     return path, info.get("title", "")
 
 
-async def get_media(msg, arg, d, audio):
-    """Lấy file từ đính kèm Telegram, hoặc từ YouTube/link. Trả về (đường dẫn, tiêu đề)."""
+def ytauto(query, out, audio):
+    """Tìm trên YouTube. Có từ khoá: lấy kết quả đầu hợp lệ. Bỏ trống: chọn ngẫu nhiên từ kho nhạc Việt / video nền."""
+    q = query or random.choice(MUSIC_Q if audio else BG_Q)
+    lo, hi = (30, 600) if audio else (20, 300)
+    with yt_dlp.YoutubeDL(yt_opts(extract_flat=True)) as y:
+        entries = (y.extract_info(f"ytsearch15:{q}", download=False) or {}).get("entries") or []
+    ok = [e for e in entries if e and lo <= (e.get("duration") or 0) <= hi]
+    if not ok:
+        raise RuntimeError("Không tìm thấy kết quả phù hợp.")
+    e = ok[0] if query else random.choice(ok[:10])
+    return ytdl(e.get("url") or "https://www.youtube.com/watch?v=" + e["id"], out, audio)
+
+
+async def pexels_bg(out):
+    """Video nền dọc miễn phí bản quyền từ Pexels (cần PEXELS_API_KEY)."""
+    async with httpx.AsyncClient(timeout=120, follow_redirects=True) as c:
+        r = await c.get(
+            "https://api.pexels.com/videos/search",
+            headers={"Authorization": E("PEXELS_API_KEY")},
+            params={"query": random.choice(PEXELS_Q), "orientation": "portrait", "size": "medium", "per_page": 20},
+        )
+        r.raise_for_status()
+        files = [
+            f for v in r.json().get("videos", []) for f in v["video_files"]
+            if f.get("file_type") == "video/mp4" and 360 <= (f.get("width") or 0) <= 1080
+        ]
+        if not files:
+            raise RuntimeError("Không tìm thấy video nền.")
+        files.sort(key=lambda f: abs(f["width"] - 720))
+        data = await c.get(random.choice(files[:8])["link"])
+    path = out.with_suffix(".mp4")
+    path.write_bytes(data.content)
+    return path
+
+
+async def fetch_asset(msg, arg, d, audio):
+    """Lấy nhạc/video nền từ file đính kèm, link, từ khoá hoặc tự chọn. Trả về (đường dẫn, tiêu đề)."""
     name = d / f"{'m' if audio else 'b'}{random.randrange(10**8)}"
+    path, title = None, ""
     if media(msg):
-        path, title = await tg_file(media(msg), name.with_suffix(".bin")), ""
-    else:
+        path = await tg_file(media(msg), name.with_suffix(".bin"))
+    elif arg.startswith("http"):
+        if not await asyncio.to_thread(public_url, arg):
+            raise RuntimeError("Link không hợp lệ.")
         async with DL:
-            path, title = await asyncio.to_thread(ytdl, f"ytsearch1:{arg}" if audio else arg, name, audio)
-        path = str(path)
+            path, title = await asyncio.to_thread(ytdl, arg, name, audio)
+    else:
+        if not audio and not arg and E("PEXELS_API_KEY"):
+            try:
+                path, title = await pexels_bg(name), "Pexels"
+            except Exception as e:
+                print("pexels error:", type(e).__name__)
+        if not path:
+            async with DL:
+                path, title = await asyncio.to_thread(ytauto, arg, name, audio)
+    path = str(path)
     await check_media(path)
     return path, title
 
 
-# ---------- Lấy nội dung hay (Mastodon công khai, không cần khoá) ----------
+async def auto_asset(chat, d, audio, tmpf):
+    """Tự chọn nhạc/video nền khi người dùng chưa đặt. Lỗi thì bỏ qua, không chặn việc tạo video."""
+    try:
+        path, _ = await fetch_asset({}, "", d, audio)
+        tmpf.append(path)
+        return path
+    except Exception as e:
+        print("auto asset error:", type(e).__name__)
+        await say(chat, "Không lấy được nhạc, bỏ qua" if audio else "Không lấy được video nền, dùng nền trơn")
+
+
+# ---------- Lấy nội dung tiếng Việt hay ----------
 def tidy(t):
     """Bỏ link, @mention, hashtag, emoji và ký tự thừa để đọc và hiển thị gọn."""
     t = re.sub(r"https?://\S+|@\w+(@[\w.]+)?|(?<!\w)#\w+|(?<!\w):[a-z0-9_]{2,}:(?!\w)", "", t)
@@ -176,37 +268,137 @@ def clean(h):
     return tidy(html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>|</p>", "\n", h))))
 
 
+def md(t):
+    t = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", t)
+    return re.sub(r"[*_>`~#]+", "", t)
+
+
+def is_vi(t):
+    """Văn bản tiếng Việt: đủ ký tự có dấu so với độ dài."""
+    return len(VI.findall(t)) >= max(3, len(t) // 20)
+
+
 def score(p):
     return p.get("favourites_count", 0) * 2 + p.get("reblogs_count", 0) + p.get("replies_count", 0)
 
 
-async def fetch_content(s, q):
-    base = E("MASTODON_URL", "https://mastodon.social").rstrip("/")
-    tag = q.strip().lstrip("#").replace(" ", "")
-    async with httpx.AsyncClient(timeout=30, headers={"User-Agent": "threads-video-bot"}) as c:
-        url = f"{base}/api/v1/timelines/tag/{tag}" if tag else f"{base}/api/v1/trends/statuses"
-        r = await c.get(url, params={"limit": 40})
-        r.raise_for_status()
-        posts = [
-            p for p in r.json()
-            if not p.get("sensitive") and p["id"] not in s["used"] and len(clean(p["content"])) >= 40
-        ]
-        lang = E("CONTENT_LANG", "vi")
-        posts = sorted([p for p in posts if p.get("language") == lang] or posts, key=score, reverse=True)
-        if not posts:
-            raise RuntimeError("Không tìm thấy bài phù hợp. Thử /laycm hashtag hoặc /taovd nội dung.")
-        p = posts[0]
-        s["used"].add(p["id"])
-        ctx = (await c.get(f"{base}/api/v1/statuses/{p['id']}/context")).json()
-    cms = sorted(
-        (x for x in ctx.get("descendants", []) if len(clean(x["content"])) >= 20 and not x.get("sensitive")),
-        key=score, reverse=True,
-    )[:3]
+async def src_threads(c, s, q):
+    """Threads API chính thức. Cần THREADS_TOKEN và quyền threads_keyword_search đã được Meta duyệt."""
+    tok = E("THREADS_TOKEN")
+    if not tok:
+        return []
+    api = E("THREADS_API", "https://graph.threads.com/v1.0")
 
     def mk(x):
-        return {"user": "@" + x["account"]["acct"].split("@")[0], "text": clean(x["content"])}
+        return {"user": "@" + (x.get("username") or "threads"), "text": tidy(x["text"])}
 
-    return [mk(p)] + [mk(x) for x in cms]
+    for kw in [q] if q else random.sample(VN_QUERIES, k=min(3, len(VN_QUERIES))):
+        r = await c.get(
+            f"{api}/keyword_search",
+            params={"q": kw, "search_type": "TOP", "media_type": "TEXT", "access_token": tok,
+                    "fields": "id,text,username,has_replies,is_reply"},
+        )
+        r.raise_for_status()
+        posts = [
+            p for p in r.json().get("data", [])
+            if p["id"] not in s["used"] and not p.get("is_reply") and is_vi(p.get("text", "")) and len(tidy(p["text"])) >= 40
+        ]
+        if not posts:
+            continue
+        p = posts[0]
+        s["used"].add(p["id"])
+        cms = []
+        if p.get("has_replies"):
+            try:
+                rr = await c.get(f"{api}/{p['id']}/replies", params={"fields": "id,text,username", "access_token": tok})
+                cms = [x for x in rr.json().get("data", []) if is_vi(x.get("text", "")) and len(tidy(x["text"])) >= 20][:3]
+            except Exception:
+                pass
+        return [mk(p)] + [mk(x) for x in cms]
+    return []
+
+
+async def src_reddit(c, s, q):
+    """Reddit công khai: bài top trong tuần + bình luận nhiều điểm nhất."""
+    cand = []
+    for sub in E("REDDIT_SUBS", "VietNam,hanoi,saigon").split(","):
+        r = await c.get(f"https://www.reddit.com/r/{sub.strip()}/top.json", params={"t": "week", "limit": 30})
+        if r.status_code != 200:
+            continue
+        for ch in r.json()["data"]["children"]:
+            d = ch["data"]
+            t = tidy(md(d.get("title", "") + ("\n" + d["selftext"] if d.get("selftext") else "")))
+            if d["id"] in s["used"] or d.get("over_18") or len(t) < 40 or not is_vi(t):
+                continue
+            if q and q.lower() not in t.lower():
+                continue
+            cand.append((d.get("score", 0), d, t))
+    if not cand:
+        return []
+    _, d, t = max(cand, key=lambda z: z[0])
+    s["used"].add(d["id"])
+    cms = []
+    r = await c.get(f"https://www.reddit.com/comments/{d['id']}.json", params={"sort": "top", "limit": 15, "depth": 1})
+    if r.status_code == 200:
+        for ch in r.json()[1]["data"]["children"]:
+            x = ch["data"]
+            xt = tidy(md(x.get("body", "")))
+            if ch["kind"] == "t1" and x.get("author") != "AutoModerator" and len(xt) >= 20 and is_vi(xt):
+                cms.append((x.get("score", 0), x.get("author", "ban"), xt))
+    cms.sort(key=lambda z: z[0], reverse=True)
+    return [{"user": "u/" + d["author"], "text": t[:700]}] + [{"user": "u/" + a, "text": xt[:300]} for _, a, xt in cms[:3]]
+
+
+async def src_mastodon(c, s, q):
+    """Mastodon công khai, không cần khoá: lọc bài tiếng Việt theo hashtag."""
+    bases = [b.strip().rstrip("/") for b in E("MASTODON_URL", "https://mastodon.social").split(",") if b.strip()]
+    tags = [q.strip().lstrip("#").replace(" ", "")] if q else VN_TAGS + [""]
+    cand = []
+    for base in bases:
+        for tag in tags:
+            url = f"{base}/api/v1/timelines/tag/{tag}" if tag else f"{base}/api/v1/trends/statuses"
+            r = await c.get(url, params={"limit": 40})
+            if r.status_code != 200:
+                continue
+            for p in r.json():
+                t = clean(p["content"])
+                if p["id"] not in s["used"] and not p.get("sensitive") and len(t) >= 40 and (p.get("language") == "vi" or is_vi(t)):
+                    cand.append((score(p), base, p, t))
+    if not cand:
+        return []
+    _, base, p, t = max(cand, key=lambda z: z[0])
+    s["used"].add(p["id"])
+    ctx = (await c.get(f"{base}/api/v1/statuses/{p['id']}/context")).json()
+    cms = []
+    for x in ctx.get("descendants", []):
+        xt = clean(x["content"])
+        if len(xt) >= 20 and not x.get("sensitive") and (x.get("language") == "vi" or is_vi(xt)):
+            cms.append((score(x), x, xt))
+    cms.sort(key=lambda z: z[0], reverse=True)
+
+    def mk(x, text):
+        return {"user": "@" + x["account"]["acct"].split("@")[0], "text": text}
+
+    return [mk(p, t)] + [mk(x, xt) for _, x, xt in cms[:3]]
+
+
+SRC = {"threads": src_threads, "reddit": src_reddit, "mastodon": src_mastodon}
+
+
+async def fetch_content(s, q):
+    async with httpx.AsyncClient(timeout=30, headers={"User-Agent": UA}, follow_redirects=True) as c:
+        for name in E("SOURCES", "threads,reddit,mastodon").split(","):
+            fn = SRC.get(name.strip())
+            if not fn:
+                continue
+            try:
+                items = await fn(c, s, q)
+            except Exception as e:
+                print("source error:", name, type(e).__name__)
+                continue
+            if items:
+                return items
+    raise RuntimeError("Không tìm thấy nội dung tiếng Việt phù hợp. Thử /laycm từ khoá hoặc /taovd nội dung.")
 
 
 # ---------- Tạo video ----------
@@ -248,7 +440,7 @@ def card(path, user, text):
     g.rounded_rectangle((0, 0, cw - 1, ch - 1), radius=pad, fill=(255, 255, 255, 240))
     r = random.Random(user)
     g.ellipse((pad, pad, pad + a, pad + a), fill=(r.randrange(40, 190), r.randrange(40, 190), r.randrange(40, 190)))
-    g.text((pad + a / 2, pad + a / 2), (user.lstrip("@")[:1] or "?").upper(), font=fb, fill="white", anchor="mm")
+    g.text((pad + a / 2, pad + a / 2), (re.sub(r"^(@|u/)", "", user)[:1] or "?").upper(), font=fb, fill="white", anchor="mm")
     g.text((pad + a + 14, pad + a / 2), user, font=fb, fill=(20, 20, 20), anchor="lm")
     y = pad + a + 16
     for ln in lines:
@@ -257,9 +449,8 @@ def card(path, user, text):
     img.save(path)
 
 
-async def make_video(s):
-    items = s["items"]
-    voice = VOICES["vi" if VI.search(" ".join(i["text"] for i in items)) else "en"][s["voice"]]
+async def make_video(items, voice_key, music, bg):
+    voice = VOICES["vi" if VI.search(" ".join(i["text"] for i in items)) else "en"][voice_key]
     tmp = Path(tempfile.mkdtemp(dir=ROOT))
     try:
         segs, total = [], 0.0  # mỗi đoạn: (mp3, png, thời lượng) -> chữ khớp tiếng chính xác
@@ -278,16 +469,16 @@ async def make_video(s):
             raise RuntimeError("Không có nội dung để đọc.")
         k, out = len(segs), tmp / "video.mp4"
         cmd = ["ffmpeg", "-y", "-v", "error"]
-        if s["bg"]:
-            cmd += ["-protocol_whitelist", "file", "-stream_loop", "-1", "-i", s["bg"]]
+        if bg:
+            cmd += ["-protocol_whitelist", "file", "-stream_loop", "-1", "-i", bg]
         else:
             cmd += ["-f", "lavfi", "-i", f"color=c=0x15151f:s={W}x{H}:r=24"]
         for mp3, _, _ in segs:
             cmd += ["-i", str(mp3)]
         for _, png, _ in segs:
             cmd += ["-i", str(png)]
-        if s["music"]:
-            cmd += ["-protocol_whitelist", "file", "-stream_loop", "-1", "-i", s["music"]]
+        if music:
+            cmd += ["-protocol_whitelist", "file", "-stream_loop", "-1", "-i", music]
         f = [f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=24[b0]"]
         t = 0.0
         for i, (_, _, d) in enumerate(segs):
@@ -296,7 +487,7 @@ async def make_video(s):
             )
             t += d
         f.append("".join(f"[{i + 1}:a]" for i in range(k)) + f"concat=n={k}:v=0:a=1[voice]")
-        if s["music"]:
+        if music:
             f.append(
                 f"[{2 * k + 1}:a]volume=0.12[mu];[voice][mu]amix=inputs=2:duration=first:dropout_transition=0,volume=2[aout]"
             )
@@ -352,22 +543,20 @@ async def handle(msg):
         q = re.sub(r"\s*\b(ytb|youtube)\b\s*$", "", arg, flags=re.I).strip()
         if q.lower() in ("tat", "tắt"):
             drop(s["music"])
-            s["music"] = None
+            s["music"] = "off"
             return await say(chat, "Đã tắt nhạc")
-        if not (q or media(msg)):
-            return await say(chat, "Cú pháp: /nhacvd tên bài hát YTB")
         await say(chat, "Đang tải nhạc")
-        path, title = await get_media(msg, q, d, True)
+        path, title = await fetch_asset(msg, q, d, True)
         drop(s["music"])
         s["music"] = path
         return await say(chat, f"Nhạc: {title}" if title else "Đã nhận nhạc")
     if cmd == "/videonguon":
-        if not (media(msg) or arg.startswith("http")):
-            return await say(chat, "Gửi video kèm lệnh hoặc /videonguon link")
-        if not media(msg) and not await asyncio.to_thread(public_url, arg):
-            return await say(chat, "Link không hợp lệ")
+        if arg.lower() in ("tat", "tắt"):
+            drop(s["bg"])
+            s["bg"] = "off"
+            return await say(chat, "Đã tắt video nền")
         await say(chat, "Đang tải video")
-        path, title = await get_media(msg, arg, d, False)
+        path, title = await fetch_asset(msg, arg, d, False)
         drop(s["bg"])
         s["bg"] = path
         return await say(chat, f"Video nền: {title}" if title else "Đã nhận video nền")
@@ -384,6 +573,7 @@ async def handle(msg):
         if wait > 0:
             return await say(chat, f"Đợi {int(wait) + 1} giây nữa")
         BUSY.add(chat)
+        tmpf = []
         try:
             if text:
                 s["items"] = [{"user": "@" + ((msg.get("from") or {}).get("username") or "ban"), "text": text}]
@@ -391,15 +581,22 @@ async def handle(msg):
                 await say(chat, "Đang lấy nội dung")
                 s["items"] = await fetch_content(s, arg if cmd == "/laycm" else "")
             credit = ", ".join(sorted({i["user"] for i in s["items"]}))
+            music, bg = s["music"], s["bg"]
+            if music is None or bg is None:
+                await say(chat, "Đang chọn nhạc và video nền")
+            music = None if music == "off" else music or await auto_asset(chat, d, True, tmpf)
+            bg = None if bg == "off" else bg or await auto_asset(chat, d, False, tmpf)
             await say(chat, "Đang tạo video")
             async with SEM:
-                path = await make_video(s)
+                path = await make_video(s["items"], s["voice"], music, bg)
             s["items"] = []
             try:
                 await send_video(chat, path, f"Nguồn: {credit}")
             finally:
                 shutil.rmtree(path.parent, ignore_errors=True)
         finally:
+            for f in tmpf:
+                drop(f)
             BUSY.discard(chat)
             LAST[chat] = time.time()
         return
